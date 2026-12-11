@@ -164,3 +164,97 @@ const CHARSET_ENCODINGS: Record<number, string> = {
 export function charSetEncoding(charSet: number): string | undefined {
   return CHARSET_ENCODINGS[charSet];
 }
+
+// Names BMFont writes for `charset` in the text and XML formats (GetCharSetName in
+// BMFont's source). Ids without a name are written as their decimal value.
+const CHARSET_NAMES: Record<number, string> = {
+  0: "ANSI",
+  1: "DEFAULT",
+  2: "SYMBOL",
+  77: "MAC",
+  128: "SHIFTJIS",
+  129: "HANGUL",
+  130: "JOHAB",
+  134: "GB2312",
+  136: "CHINESEBIG5",
+  161: "GREEK",
+  162: "TURKISH",
+  163: "VIETNAMESE",
+  177: "HEBREW",
+  178: "ARABIC",
+  186: "BALTIC",
+  204: "RUSSIAN",
+  222: "THAI",
+  238: "EASTEUROPE",
+  255: "OEM",
+};
+
+const CHARSET_IDS: Record<string, number> = Object.fromEntries(
+  Object.entries(CHARSET_NAMES).map(([id, name]) => [name, Number(id)]),
+);
+
+export function charSetName(charSet: number): string {
+  return CHARSET_NAMES[charSet] ?? String(charSet);
+}
+
+/**
+ * Reads a text or XML `charset` value: a BMFont name, a decimal id, or "" (0).
+ * Lenient: ignores case and a "_CHARSET" suffix; unknown names read as 0, like BMFont.
+ */
+export function charSetFromName(name: string): number {
+  const key = name.trim().toUpperCase().replace(/_CHARSET$/, "");
+  if (key in CHARSET_IDS) return CHARSET_IDS[key];
+  const match = /^[+-]?\d+/.exec(key);
+  return match ? Number(match[0]) + 0 : 0;
+}
+
+export type CharDecoder = (id: number) => string;
+
+function unicodeChar(id: number): string {
+  try {
+    return String.fromCodePoint(id);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Derives the text for char ids. Unicode fonts use code points; other fonts use
+ * the code page selected by charSet (double-byte codes carry the lead byte in the
+ * high byte). `assumeUnicode` decodes as Unicode whatever the flags say.
+ */
+export function makeCharDecoder(info: FntInfo, assumeUnicode = false): CharDecoder {
+  if (info.unicode || assumeUnicode) return unicodeChar;
+  const encoding = charSetEncoding(info.charSet);
+  let decoder: TextDecoder | undefined;
+  if (encoding) {
+    try {
+      decoder = new TextDecoder(encoding, { fatal: true });
+    } catch {
+      decoder = undefined; // runtime without this legacy encoding
+    }
+  }
+  return (id) => {
+    if (decoder && id <= 0xffff) {
+      const bytes = id > 0xff ? new Uint8Array([id >> 8, id & 0xff]) : new Uint8Array([id]);
+      try {
+        // A valid code is exactly one character (rejects e.g. two single-byte chars)
+        const text = decoder.decode(bytes);
+        return [...text].length === 1 ? text : "";
+      } catch {
+        return "";
+      }
+    }
+    // Unknown code page: only ASCII is shared by all of them
+    return id < 0x80 ? String.fromCharCode(id) : "";
+  };
+}
+
+/** Accepts the input types every reader takes and returns its bytes. */
+export function toBytes(input: ArrayBuffer | ArrayBufferView, reader: string): Uint8Array {
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  // Object.prototype.toString also recognises buffers from other realms (iframes, vm contexts)
+  const tag = Object.prototype.toString.call(input);
+  if (tag === "[object ArrayBuffer]" || tag === "[object SharedArrayBuffer]") return new Uint8Array(input as ArrayBuffer);
+  throw new TypeError(`${reader} expects an ArrayBuffer or an ArrayBufferView (e.g. Uint8Array, Buffer)`);
+}

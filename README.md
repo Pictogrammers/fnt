@@ -1,6 +1,6 @@
 # @pictogrammers/fnt
 
-Parse and serialize the [AngelCode BMFont](https://www.angelcode.com/products/bmfont/doc/file_format.html) binary format (`.fnt`).
+Parse and serialize [AngelCode BMFont](https://www.angelcode.com/products/bmfont/doc/file_format.html) font descriptors (`.fnt`) in all three formats BMFont writes: binary, text and XML.
 
 Supports Node.js and the browser. No runtime dependencies.
 
@@ -13,14 +13,23 @@ npm install @pictogrammers/fnt
 ## API
 
 ```ts
-import { readFnt, writeFnt } from '@pictogrammers/fnt';
+import { readFnt, writeFnt, readTextFnt, writeTextFnt, readXmlFnt, writeXmlFnt } from '@pictogrammers/fnt';
 import type { FntFont, FntInfo, FntCommon, FntChar, FntKerning, WriteFntOptions } from '@pictogrammers/fnt';
 
+// Binary
 readFnt(input: ArrayBuffer | ArrayBufferView): FntFont  // Uint8Array, Buffer, DataView, ...
 writeFnt(font: FntFont, options?: { strict?: boolean }): Uint8Array
+
+// Text
+readTextFnt(input: string | ArrayBuffer | ArrayBufferView): FntFont
+writeTextFnt(font: FntFont, options?: { strict?: boolean }): string
+
+// XML
+readXmlFnt(input: string | ArrayBuffer | ArrayBufferView): FntFont
+writeXmlFnt(font: FntFont, options?: { strict?: boolean }): string
 ```
 
-Reading is lenient: `readFnt` accepts files that break the spec's rules and returns their values as stored. Writing is strict: by default, `writeFnt` only writes files that follow the spec.
+All three readers return the same `FntFont` object, so a font read in one format can be written in another. Reading is lenient: the readers accept files that break the spec's rules and return their values as stored. Writing is strict: by default, the writers only write files that follow the spec.
 
 ### `FntFont`
 
@@ -39,6 +48,8 @@ See [`shared.ts`](./src/shared.ts) for the full type definitions.
 ### Errors
 
 `readFnt` throws an `Error` for a file that isn't BMF version 3, has a missing info or common block, or is truncated or malformed (for example, a block that runs past the end of the file). It doesn't skip the bad data.
+
+`readTextFnt` and `readXmlFnt` only throw when the input has neither an info nor a common tag, or is in one of the other formats (the message names the reader to use).
 
 `writeFnt` always throws when the file can't be written correctly:
 
@@ -65,7 +76,28 @@ writeFnt(font);                            // throws, naming the first rule the 
 writeFnt(font, { strict: false });         // writes the values as they are
 ```
 
+`writeTextFnt` and `writeXmlFnt` use the same options and the same strict rules. Text and XML can hold any integer, so outside strict mode they only require integers. In strict mode they also apply the binary field ranges and the `common.pages` check, so their output also converts to binary. They don't require page names of equal length; only the binary layout needs that.
+
 `writeFnt` can't check anything that depends on the texture files. It can't confirm that the page names exist, that `scaleW`/`scaleH` match the textures' real size, or that the channel fields describe the pixels. Values the spec doesn't limit, such as `fontSize`, `base` and `lineHeight`, are written as given.
+
+### Text and XML formats
+
+The spec describes what each tag and key means, but gives no grammar for the text or XML files. The writers match the files the BMFont tool writes, which other readers expect:
+
+- **Layout.** Lines end in CRLF. The text writer pads char and kerning values into columns as BMFont does. The kerning lines (or `<kernings>` element) are left out when there are no pairs.
+- **`charset`.** Written as BMFont's name for `info.charSet` (`ANSI`, `SHIFTJIS`, `RUSSIAN`, ...), as its number if it has no name, or as `""` for a unicode font with `charSet` 0.
+- **Invalid-char glyph.** Id 0xFFFFFFFF is written as `-1`, as BMFont writes it, and read back as 0xFFFFFFFF.
+- **`fixedHeight`.** BMFont doesn't write it in any format. To keep everything `writeFnt` stores, the writers add `fixedHeight=1` to the info tag, but only when it's set.
+- **Escaping.** BMFont escapes nothing. `writeXmlFnt` escapes names, so its output is always well-formed XML. The text format has no escaping, so `writeTextFnt` refuses a `"` in a name in strict mode, and a line break always.
+
+The readers accept what other tools write:
+
+- Any line ending, extra or missing whitespace, a byte order mark, and UTF-8, UTF-16 or Windows-1252 bytes. `readXmlFnt` also honours an encoding declaration.
+- Keys and tags in any order or case, quoted or unquoted values, and quotes left unescaped inside a quoted value.
+- Unknown tags and keys are ignored. Missing keys get BMFont's defaults (for example, `stretchH` 100 and `chnl` 15). Numbers are read like C's `strtol`, so `1.5` reads as 1.
+- The `chars count` and `kernings count` values aren't trusted; every char and kerning tag is read. Pages are placed by their `id`.
+- `readXmlFnt` finds the elements wherever they're nested. It skips comments, CDATA and doctypes, and decodes entities.
+- Some tools (Hiero, for one) write `unicode=0` with `charset=""` for Unicode ids. The readers return the flags as stored, but decode those ids as Unicode for `char`, `firstChar` and `secondChar`.
 
 ### Notes
 
@@ -129,6 +161,17 @@ const font = readFnt(readFileSync('OpenSans-Regular-16.fnt'));
 font.info.outline = 1;
 
 writeFileSync('OpenSans-Regular-16-modified.fnt', writeFnt(font));
+```
+
+### Convert between formats
+
+```ts
+import { readFileSync, writeFileSync } from 'fs';
+import { readTextFnt, writeFnt, writeXmlFnt } from '@pictogrammers/fnt';
+
+const font = readTextFnt(readFileSync('font.fnt'));  // text descriptor
+writeFileSync('font-binary.fnt', writeFnt(font));    // binary
+writeFileSync('font.xml', writeXmlFnt(font));        // XML
 ```
 
 ### Convert to JSON

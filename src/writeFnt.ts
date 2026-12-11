@@ -4,25 +4,11 @@
 export type { FntPadding, FntSpacing, FntInfo, FntCommon, FntChar, FntKerning, FntFont } from "./shared.js";
 import type { FntFont, FntInfo, FntCommon, FntChar, FntKerning } from "./shared.js";
 import { INFO_BITS, COMMON_BITS, INFO_FIXED_SIZE, COMMON_SIZE, CHAR_SIZE, KERNING_SIZE } from "./shared.js";
+import { check, validateSpec } from "./validate.js";
+import type { WriteFntOptions } from "./validate.js";
+export type { WriteFntOptions } from "./validate.js";
 
 const enc = new TextEncoder();
-
-const RANGES = {
-  uint8: [0, 0xff],
-  uint16: [0, 0xffff],
-  int16: [-0x8000, 0x7fff],
-  uint32: [0, 0xffffffff],
-} as const;
-
-type IntType = keyof typeof RANGES;
-
-// Throws instead of letting DataView / Uint8Array silently wrap the value
-function check(value: number, type: IntType, field: string): number {
-  const [min, max] = RANGES[type];
-  if (!Number.isInteger(value) || value < min || value > max)
-    throw new RangeError(`${field} must be an integer in the ${type} range ${min}..${max}, got ${value}`);
-  return value;
-}
 
 function encodeName(value: string, field: string): Uint8Array {
   if (value.includes("\0")) throw new Error(`${field} must not contain a null character`);
@@ -131,61 +117,6 @@ function writeKerningsBlock(kernings: FntKerning[]): Uint8Array {
     v.setInt16 (b + 8, check(k.amount, "int16",  `${f}.amount`), true);
   }
   return data;
-}
-
-export interface WriteFntOptions {
-  /**
-   * Also require values to follow the spec's rules, not just fit their fields (default true).
-   * Pass false to write fonts read from files that don't follow the spec.
-   */
-  strict?: boolean;
-}
-
-// BMFont's optional "invalid char" glyph is written with id -1
-const INVALID_CHAR_ID = 0xffffffff;
-const CHANNEL_VALUES = "0 (glyph), 1 (outline), 2 (glyph and outline), 3 (zero) or 4 (one)";
-
-function specError(message: string): Error {
-  return new Error(`${message} (pass { strict: false } to write it anyway)`);
-}
-
-function validateSpec(font: FntFont): void {
-  const { info, common, pages, chars, kernings } = font;
-
-  for (const key of ["alphaChnl", "redChnl", "greenChnl", "blueChnl"] as const)
-    if (common[key] > 4) throw specError(`common.${key} must be ${CHANNEL_VALUES}, got ${common[key]}`);
-
-  const channels = common.packed ? [1, 2, 4, 8] : [15];
-  const ids = new Set<number>();
-  chars.forEach((c, i) => {
-    const f = `chars[${i}]`;
-    if (c.id !== INVALID_CHAR_ID) {
-      if (info.unicode && (c.id > 0x10ffff || (c.id >= 0xd800 && c.id <= 0xdfff)))
-        throw specError(`${f}.id ${c.id} is not a Unicode scalar value, but info.unicode is set`);
-      if (!info.unicode && c.id > 0xffff)
-        throw specError(`${f}.id ${c.id} is above 0xFFFF, the largest code in a non-unicode charset`);
-    }
-    if (ids.has(c.id)) throw specError(`${f}.id ${c.id} is used by more than one char`);
-    ids.add(c.id);
-    if (c.page >= pages.length)
-      throw specError(`${f}.page ${c.page} does not exist; the font has ${pages.length} page(s)`);
-    if (!channels.includes(c.chnl))
-      throw specError(`${f}.chnl must be ${common.packed ? "1, 2, 4 or 8 in a packed font" : "15 when the font is not packed"}, got ${c.chnl}`);
-    if (c.x + c.width > common.scaleW || c.y + c.height > common.scaleH)
-      throw specError(`${f} at ${c.x},${c.y} sized ${c.width}x${c.height} extends past the ${common.scaleW}x${common.scaleH} texture`);
-  });
-
-  const pairs = new Set<string>();
-  kernings.forEach((k, i) => {
-    const f = `kernings[${i}]`;
-    if (!ids.has(k.first)) throw specError(`${f}.first ${k.first} is not the id of a char`);
-    if (!ids.has(k.second)) throw specError(`${f}.second ${k.second} is not the id of a char`);
-    const pair = `${k.first},${k.second}`;
-    if (pairs.has(pair)) throw specError(`${f} repeats the pair ${pair}`);
-    pairs.add(pair);
-  });
-  if (kernings.length > 0 && kernings.every(k => k.amount === 0))
-    throw specError("Every kerning pair has amount 0; the spec only includes the kerning block when a pair has a non-zero amount");
 }
 
 export function writeFnt(font: FntFont, options: WriteFntOptions = {}): Uint8Array {

@@ -1,7 +1,7 @@
 {
   "name": "@pictogrammers/fnt",
-  "version": "2.0.0",
-  "description": "Parse and serialize the AngelCode BMFont binary format (.fnt)",
+  "version": "2.1.0",
+  "description": "Parse and serialize AngelCode BMFont files (.fnt) in the binary, text and XML formats",
   "license": "MIT",
   "author": "",
   "type": "module",

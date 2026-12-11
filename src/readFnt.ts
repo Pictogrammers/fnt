@@ -5,21 +5,14 @@ export type { FntPadding, FntSpacing, FntInfo, FntCommon, FntChar, FntKerning, F
 import type { FntInfo, FntCommon, FntChar, FntKerning, FntFont } from "./shared.js";
 import {
   INFO_BITS, COMMON_BITS, LSB_INFO_BITS, LSB_COMMON_BITS, BMFONT_RESERVED_INFO_BITS,
-  INFO_FIXED_SIZE, COMMON_SIZE, CHAR_SIZE, KERNING_SIZE, charSetEncoding,
+  INFO_FIXED_SIZE, COMMON_SIZE, CHAR_SIZE, KERNING_SIZE, makeCharDecoder, toBytes,
 } from "./shared.js";
+import type { CharDecoder } from "./shared.js";
 
 const utf8 = new TextDecoder("utf-8");
 
 function dv(data: Uint8Array): DataView {
   return new DataView(data.buffer, data.byteOffset, data.byteLength);
-}
-
-function toBytes(input: ArrayBuffer | ArrayBufferView): Uint8Array {
-  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  // Object.prototype.toString also recognises buffers from other realms (iframes, vm contexts)
-  const tag = Object.prototype.toString.call(input);
-  if (tag === "[object ArrayBuffer]" || tag === "[object SharedArrayBuffer]") return new Uint8Array(input as ArrayBuffer);
-  throw new TypeError("readFnt expects an ArrayBuffer or an ArrayBufferView (e.g. Uint8Array, Buffer)");
 }
 
 function readNullTerminatedString(data: Uint8Array, offset: number): { value: string; end: number } {
@@ -98,45 +91,6 @@ function parsePagesBlock(data: Uint8Array): string[] {
   return pages;
 }
 
-type CharDecoder = (id: number) => string;
-
-function unicodeChar(id: number): string {
-  try {
-    return String.fromCodePoint(id);
-  } catch {
-    return "";
-  }
-}
-
-// When the font is not unicode, ids are character codes in the code page
-// selected by charSet (double-byte codes carry the lead byte in the high byte).
-function makeCharDecoder(info: FntInfo): CharDecoder {
-  if (info.unicode) return unicodeChar;
-  const encoding = charSetEncoding(info.charSet);
-  let decoder: TextDecoder | undefined;
-  if (encoding) {
-    try {
-      decoder = new TextDecoder(encoding, { fatal: true });
-    } catch {
-      decoder = undefined; // runtime without this legacy encoding
-    }
-  }
-  return (id) => {
-    if (decoder && id <= 0xffff) {
-      const bytes = id > 0xff ? new Uint8Array([id >> 8, id & 0xff]) : new Uint8Array([id]);
-      try {
-        // A valid code is exactly one character (rejects e.g. two single-byte chars)
-        const text = decoder.decode(bytes);
-        return [...text].length === 1 ? text : "";
-      } catch {
-        return "";
-      }
-    }
-    // Unknown code page: only ASCII is shared by all of them
-    return id < 0x80 ? String.fromCharCode(id) : "";
-  };
-}
-
 function parseCharsBlock(data: Uint8Array, toChar: CharDecoder): FntChar[] {
   const count = data.length / CHAR_SIZE;
   const v = dv(data);
@@ -181,7 +135,7 @@ function parseKerningsBlock(data: Uint8Array, toChar: CharDecoder): FntKerning[]
 }
 
 export function readFnt(input: ArrayBuffer | ArrayBufferView): FntFont {
-  const data = toBytes(input);
+  const data = toBytes(input, "readFnt");
 
   if (data.length < 4 || data[0] !== 0x42 || data[1] !== 0x4d || data[2] !== 0x46)
     throw new Error("Not a valid BMF font file");
