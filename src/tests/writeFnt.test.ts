@@ -3,7 +3,7 @@ import * as path from "path";
 import { describe, it, expect } from "vitest";
 import { readFnt } from "../readFnt.js";
 import { writeFnt } from "../writeFnt.js";
-import type { FntFont } from "../shared.js";
+import type { FntFont, FntChar } from "../shared.js";
 
 const FONTS = path.resolve(__dirname, "fonts");
 const fontPath = (name: string) => path.join(FONTS, name);
@@ -12,8 +12,15 @@ function readFont(name: string): FntFont {
   return readFnt(fs.readFileSync(fontPath(name)));
 }
 
+function glyph(id: number): FntChar {
+  const char = Number.isInteger(id) && id >= 0 && id <= 0x10ffff ? String.fromCodePoint(id) : "";
+  return { id, char, x: 0, y: 0, width: 1, height: 1, xoffset: 0, yoffset: 0, xadvance: 1, page: 0, chnl: 15 };
+}
+
+// Without explicit chars, adds a glyph for every id the kerning pairs use (strict mode requires them)
 function makeFont(overrides: Partial<FntFont> = {}): FntFont {
   const pages = overrides.pages ?? ["font.png"];
+  const kernIds = [...new Set((overrides.kernings ?? []).flatMap(k => [k.first, k.second]))];
   return {
     info: {
       face: "Test", fontSize: 16, smooth: true, unicode: true,
@@ -31,7 +38,7 @@ function makeFont(overrides: Partial<FntFont> = {}): FntFont {
       ...overrides.common,
     },
     pages,
-    chars: overrides.chars ?? [],
+    chars: overrides.chars ?? kernIds.map(glyph),
     kernings: overrides.kernings ?? [],
   };
 }
@@ -102,9 +109,21 @@ describe("writeFnt – info block (block type 1)", () => {
     expect(readFnt(writeFnt(f)).info.fontSize).toBe(-13163);
   });
 
+  it("writes flags in BMFont's bit layout (spec bit 0 = 0x80)", () => {
+    const bitField = (flags: Partial<FntFont["info"]>) =>
+      writeFnt(makeFont({ info: { ...makeFont().info, smooth: false, unicode: false, ...flags } }))[4 + 5 + 2];
+    expect(bitField({})).toBe(0x00);
+    expect(bitField({ smooth: true })).toBe(0x80);
+    expect(bitField({ unicode: true })).toBe(0x40);
+    expect(bitField({ italic: true })).toBe(0x20);
+    expect(bitField({ bold: true })).toBe(0x10);
+    expect(bitField({ fixedHeight: true })).toBe(0x08);
+  });
+
   it("roundtrips smooth and unicode flags (bits 0-1)", () => {
     const off = makeFont({ info: { ...makeFont().info, smooth: false, unicode: false } });
     expect(readFnt(writeFnt(off)).info).toMatchObject({ smooth: false, unicode: false });
+    expect(readFnt(writeFnt(makeFont())).info).toMatchObject({ smooth: true, unicode: true });
   });
 
   it("roundtrips italic flag (bit 2)", () => {
@@ -173,6 +192,12 @@ describe("writeFnt – common block (block type 2)", () => {
     expect(readFnt(writeFnt(f)).common.pages).toBe(2);
   });
 
+  it("writes packed as 0x01 (spec bit 7)", () => {
+    const out = writeFnt(makeFont({ common: { ...makeFont().common, packed: true } }));
+    const infoSize = new DataView(out.buffer).getUint32(5, true);
+    expect(out[4 + 5 + infoSize + 5 + 10]).toBe(0x01);
+  });
+
   it("roundtrips packed flag set", () => {
     const f = makeFont({ common: { ...makeFont().common, packed: true } });
     expect(readFnt(writeFnt(f)).common.packed).toBe(true);
@@ -204,9 +229,28 @@ describe("writeFnt – pages block (block type 3)", () => {
     expect(readFnt(writeFnt(f)).pages).toEqual(["page0.png", "page1.png"]);
   });
 
-  it("roundtrips multiple pages with unequal-length names (padded to stride)", () => {
+  it("throws on unequal-length names (the spec requires equal lengths)", () => {
     const f = makeFont({ pages: ["a.png", "long-name.png"], common: { ...makeFont().common, pages: 2 } });
-    expect(readFnt(writeFnt(f)).pages).toEqual(["a.png", "long-name.png"]);
+    expect(() => writeFnt(f)).toThrow("pages[0] is 5 bytes but pages[1] is 13 bytes");
+  });
+
+  it("compares name lengths in UTF-8 bytes", () => {
+    const f = makeFont({ pages: ["é.png", "ab.png"], common: { ...makeFont().common, pages: 2 } });
+    expect(readFnt(writeFnt(f)).pages).toEqual(["é.png", "ab.png"]);
+  });
+
+  it("throws on empty page names or names containing a null", () => {
+    expect(() => writeFnt(makeFont({ pages: [""] }))).toThrow("Page names must not be empty");
+    expect(() => writeFnt(makeFont({ pages: ["a\0b"] }))).toThrow("pages[0] must not contain a null character");
+  });
+
+  it("throws when common.pages does not match the number of page names", () => {
+    const f = makeFont({ pages: ["x.png"], common: { ...makeFont().common, pages: 7 } });
+    expect(() => writeFnt(f)).toThrow("common.pages (7) must equal pages.length (1)");
+  });
+
+  it("writes an empty pages block when there are no pages", () => {
+    expect(readFnt(writeFnt(makeFont({ pages: [] }))).pages).toEqual([]);
   });
 
   it("encodes pages block sized as p * stride bytes", () => {
@@ -254,7 +298,8 @@ describe("writeFnt – chars block (block type 4)", () => {
 
   it("roundtrips page and chnl", () => {
     const ch = { ...sampleChars[0], page: 1, chnl: 8 };
-    expect(readFnt(writeFnt(makeFont({ chars: [ch] }))).chars[0]).toMatchObject({ page: 1, chnl: 8 });
+    const f = makeFont({ pages: ["p0.png", "p1.png"], chars: [ch], common: { ...makeFont().common, pages: 2, packed: true } });
+    expect(readFnt(writeFnt(f)).chars[0]).toMatchObject({ page: 1, chnl: 8 });
   });
 
   it("roundtrips char unicode mapping", () => {
@@ -314,15 +359,151 @@ describe("writeFnt – kernings block (block type 5)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Value validation
+// ---------------------------------------------------------------------------
+
+describe("writeFnt – value validation", () => {
+  const char = { id: 65, char: "A", x: 0, y: 0, width: 1, height: 1, xoffset: 0, yoffset: 0, xadvance: 1, page: 0, chnl: 15 };
+  const kern = { first: 65, firstChar: "A", second: 66, secondChar: "B", amount: 0 };
+
+  it.each([
+    ["info.fontSize", { info: { ...makeFont().info, fontSize: 32768 } }],
+    ["info.charSet", { info: { ...makeFont().info, charSet: 256 } }],
+    ["info.stretchH", { info: { ...makeFont().info, stretchH: -1 } }],
+    ["info.padding.up", { info: { ...makeFont().info, padding: { up: 256, right: 0, down: 0, left: 0 } } }],
+    ["info.spacing.vertical", { info: { ...makeFont().info, spacing: { horizontal: 0, vertical: -1 } } }],
+    ["info.outline", { info: { ...makeFont().info, outline: 1.5 } }],
+    ["common.lineHeight", { common: { ...makeFont().common, lineHeight: 70000 } }],
+    ["common.alphaChnl", { common: { ...makeFont().common, alphaChnl: 256 } }],
+    ["chars[0].id", { chars: [{ ...char, id: 2 ** 32 }] }],
+    ["chars[0].x", { chars: [{ ...char, x: 65536 }] }],
+    ["chars[0].xoffset", { chars: [{ ...char, xoffset: -32769 }] }],
+    ["chars[0].page", { chars: [{ ...char, page: 300 }] }],
+    ["chars[0].chnl", { chars: [{ ...char, chnl: NaN }] }],
+    ["kernings[0].second", { chars: [char], kernings: [{ ...kern, second: -1 }] }],
+    ["kernings[0].amount", { kernings: [{ ...kern, amount: 40000 }] }],
+  ] as Array<[string, Partial<FntFont>]>)("throws a RangeError naming %s instead of wrapping", (field, overrides) => {
+    expect(() => writeFnt(makeFont(overrides))).toThrow(RangeError);
+    expect(() => writeFnt(makeFont(overrides))).toThrow(field);
+  });
+
+  it("accepts the limits of each field type (strict: false)", () => {
+    const f = makeFont({
+      info: { ...makeFont().info, fontSize: -32768, charSet: 255, stretchH: 65535 },
+      chars: [{ ...char, id: 0xffffffff, x: 65535, xoffset: -32768, xadvance: 32767, page: 255, chnl: 255 }],
+      kernings: [{ ...kern, first: 0xffffffff, amount: -32768 }],
+    });
+    const r = readFnt(writeFnt(f, { strict: false }));
+    expect(r.info).toMatchObject({ fontSize: -32768, charSet: 255, stretchH: 65535 });
+    expect(r.chars[0]).toMatchObject({ id: 0xffffffff, x: 65535, xoffset: -32768, xadvance: 32767, page: 255, chnl: 255 });
+    expect(r.kernings[0]).toMatchObject({ first: 0xffffffff, amount: -32768 });
+  });
+
+  it("throws when the face name contains a null", () => {
+    expect(() => writeFnt(makeFont({ info: { ...makeFont().info, face: "a\0b" } }))).toThrow("info.face must not contain a null");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Strict validation (default) – values must follow the spec's rules
+// ---------------------------------------------------------------------------
+
+describe("writeFnt – strict validation", () => {
+  const base = makeFont();
+  const packed = { ...base.common, packed: true };
+  const unicodeOff = { ...base.info, unicode: false };
+  const kern = (first: number, second: number, amount = -1) => ({ first, firstChar: "", second, secondChar: "", amount });
+
+  it.each([
+    ["a channel value above 4", { common: { ...base.common, alphaChnl: 5 } }, "common.alphaChnl must be 0 (glyph)"],
+    ["a unicode id above U+10FFFF", { chars: [{ ...glyph(65), id: 0x110000 }] }, "chars[0].id 1114112 is not a Unicode scalar value"],
+    ["a unicode id that is a surrogate", { chars: [{ ...glyph(65), id: 0xd800 }] }, "chars[0].id 55296 is not a Unicode scalar value"],
+    ["a non-unicode id above 0xFFFF", { info: unicodeOff, chars: [{ ...glyph(65), id: 0x10000 }] }, "chars[0].id 65536 is above 0xFFFF"],
+    ["a duplicate char id", { chars: [glyph(65), glyph(66), glyph(65)] }, "chars[2].id 65 is used by more than one char"],
+    ["a page that does not exist", { chars: [{ ...glyph(65), page: 1 }] }, "chars[0].page 1 does not exist; the font has 1 page(s)"],
+    ["chnl other than 15 when not packed", { chars: [{ ...glyph(65), chnl: 8 }] }, "chars[0].chnl must be 15 when the font is not packed, got 8"],
+    ["chnl 15 in a packed font", { common: packed, chars: [glyph(65)] }, "chars[0].chnl must be 1, 2, 4 or 8 in a packed font, got 15"],
+    ["chnl 0", { chars: [{ ...glyph(65), chnl: 0 }] }, "chars[0].chnl must be 15"],
+    ["a glyph past the right edge", { chars: [{ ...glyph(65), x: 120, width: 9 }] }, "chars[0] at 120,0 sized 9x1 extends past the 128x128 texture"],
+    ["a glyph past the bottom edge", { chars: [{ ...glyph(65), y: 128, height: 1 }] }, "extends past the 128x128 texture"],
+    ["a kerning first id with no char", { chars: [glyph(66)], kernings: [kern(65, 66)] }, "kernings[0].first 65 is not the id of a char"],
+    ["a kerning second id with no char", { chars: [glyph(65)], kernings: [kern(65, 66)] }, "kernings[0].second 66 is not the id of a char"],
+    ["a repeated kerning pair", { kernings: [kern(65, 66), kern(65, 66, -2)] }, "kernings[1] repeats the pair 65,66"],
+    ["kerning pairs that are all zero", { kernings: [kern(65, 66, 0), kern(66, 65, 0)] }, "Every kerning pair has amount 0"],
+  ] as Array<[string, Partial<FntFont>, string]>)("throws on %s, unless strict is false", (_, overrides, message) => {
+    const f = makeFont(overrides);
+    expect(() => writeFnt(f)).toThrow(message);
+    expect(() => writeFnt(f)).toThrow("pass { strict: false } to write it anyway");
+    expect(() => writeFnt(f, { strict: false })).not.toThrow();
+  });
+
+  it("accepts values the spec allows", () => {
+    const f = makeFont({
+      pages: ["p0.png", "p1.png"],
+      common: { ...packed, pages: 2, alphaChnl: 4, redChnl: 0, greenChnl: 1, blueChnl: 2 },
+      chars: [
+        { ...glyph(0x10ffff), chnl: 1 },
+        { ...glyph(0x1f600), page: 1, chnl: 2, x: 127, width: 1, y: 127, height: 1 }, // touches the texture edge
+        { ...glyph(65), chnl: 4 },
+        { ...glyph(66), chnl: 8 },
+        { ...glyph(0xffffffff), char: "", chnl: 8 }, // BMFont's invalid char glyph (id -1)
+      ],
+      kernings: [kern(65, 66, -1), kern(66, 65, 0), kern(0xffffffff, 65, 2)], // zero is fine alongside non-zero
+    });
+    expect(() => writeFnt(f)).not.toThrow();
+    expect(() => writeFnt(f, { strict: true })).not.toThrow();
+  });
+
+  it("accepts non-unicode ids up to 0xFFFF", () => {
+    expect(() => writeFnt(makeFont({ info: unicodeOff, chars: [glyph(0x82a0), glyph(0xffff)] }))).not.toThrow();
+  });
+
+  it("reports a value that does not fit its field before a spec rule", () => {
+    const f = makeFont({ chars: [{ ...glyph(65), page: 300 }] });
+    expect(() => writeFnt(f)).toThrow(RangeError);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Roundtrip – all real fonts
 // ---------------------------------------------------------------------------
 
 describe("writeFnt – roundtrip real fonts", () => {
   const fntFiles = fs.readdirSync(FONTS).filter(f => f.endsWith(".fnt")).sort();
+  const NONCONFORMING = path.join(FONTS, "nonconforming");
 
   it.each(fntFiles)("%s roundtrips without data loss", (name) => {
     const original = readFont(name);
     const reparsed = readFnt(writeFnt(original));
     expect(reparsed).toEqual(original);
+  });
+
+  it.each(fntFiles)("%s is rewritten byte-identically", (name) => {
+    const original = fs.readFileSync(fontPath(name));
+    expect(Buffer.from(writeFnt(readFnt(original))).equals(original)).toBe(true);
+  });
+
+  it.each(fntFiles)("non-conforming %s is refused by default", (name) => {
+    const original = readFnt(fs.readFileSync(path.join(NONCONFORMING, name)));
+    expect(() => writeFnt(original)).toThrow("pass { strict: false } to write it anyway");
+  });
+
+  it.each(fntFiles)("non-conforming %s roundtrips without data loss (strict: false)", (name) => {
+    const original = readFnt(fs.readFileSync(path.join(NONCONFORMING, name)));
+    expect(readFnt(writeFnt(original, { strict: false }))).toEqual(original);
+  });
+
+  it.each(fntFiles)("non-conforming %s is rewritten byte-identically apart from the bitfields and an empty kerning block (strict: false)", (name) => {
+    const original = new Uint8Array(fs.readFileSync(path.join(NONCONFORMING, name)));
+    const out = writeFnt(readFnt(original), { strict: false });
+    // These use the least-significant-bit-first flag layout; writeFnt emits BMFont's
+    const infoSize = new DataView(original.buffer).getUint32(5, true);
+    const expected = original.slice();
+    expected[4 + 5 + 2] = 0xc0;                 // smooth | unicode
+    expected[4 + 5 + infoSize + 5 + 10] = 0x01; // packed
+    // An empty kerning block (5 + 0 bytes) is optional and is not written back
+    const tail = expected.subarray(expected.length - 5);
+    const trimmed = tail[0] === 5 && tail[1] + tail[2] + tail[3] + tail[4] === 0 ? expected.subarray(0, expected.length - 5) : expected;
+    expect(Buffer.from(out).equals(Buffer.from(trimmed))).toBe(true);
   });
 });
